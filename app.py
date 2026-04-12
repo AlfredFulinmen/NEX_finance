@@ -1,11 +1,39 @@
 import json
 from pathlib import Path
+import tempfile
 
 import pandas as pd
-import streamlit as st
 
+try:
+    import streamlit as st
+except (
+    ModuleNotFoundError
+):  # allows running pure unit tests without streamlit installed
 
-PRODUCT_LINES = ["1a", "1b", "2a", "2b", "3a", "3b", "4", "5a", "5b", "6a", "6b", "6c", "6d", "6e"]
+    class _StreamlitStub:
+        def __getattr__(self, _name):
+            raise RuntimeError(
+                "streamlit is required to run the UI. Install requirements.txt"
+            )
+
+    st = _StreamlitStub()
+
+PRODUCT_LINES = [
+    "1a",
+    "1b",
+    "2a",
+    "2b",
+    "3a",
+    "3b",
+    "4",
+    "5a",
+    "5b",
+    "6a",
+    "6b",
+    "6c",
+    "6d",
+    "6e",
+]
 DATA_DIR = Path(__file__).parent / "data"
 COST_PATH = DATA_DIR / "cost_items.json"
 PNL_PATH = DATA_DIR / "pnl.json"
@@ -36,21 +64,31 @@ DEFAULT_COST_ITEMS = [
 ]
 
 DEFAULT_PNL = {line: {"revenue": 0} for line in PRODUCT_LINES}
-DEFAULT_OKRS = [{"team": "Alpha", "objective": "Grow A-FUND", "progress": 0.6, "notes": ""}]
+DEFAULT_OKRS = [
+    {"team": "Alpha", "objective": "Grow A-FUND", "progress": 0.6, "notes": ""}
+]
 DEFAULT_CONFIG = {"incentive_rate": 0.2}
 
 
 def load_json(path: Path, default):
     if not path.exists():
         return default
-    with path.open("r", encoding="utf-8") as file:
-        return json.load(file)
+    try:
+        with path.open("r", encoding="utf-8") as file:
+            return json.load(file)
+    except (json.JSONDecodeError, OSError):
+        return default
 
 
 def save_json(path: Path, payload):
     path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(payload, file, indent=2)
+    with tempfile.NamedTemporaryFile(
+        "w", encoding="utf-8", dir=path.parent, delete=False
+    ) as tmp:
+        json.dump(payload, tmp, indent=2)
+        tmp.flush()
+        temp_name = tmp.name
+    Path(temp_name).replace(path)
 
 
 def ensure_data_files():
@@ -96,12 +134,20 @@ def normalize_okrs(records):
 
 def cost_df():
     records = normalize_cost_items(load_json(COST_PATH, DEFAULT_COST_ITEMS))
-    return pd.DataFrame(records, columns=["id", "department", "team", "total_cost", *PRODUCT_LINES])
+    return pd.DataFrame(
+        records, columns=["id", "department", "team", "total_cost", *PRODUCT_LINES]
+    )
 
 
 def pnl_df():
     raw = load_json(PNL_PATH, DEFAULT_PNL)
-    rows = [{"product_line": line, "revenue": float(raw.get(line, {}).get("revenue", 0) or 0)} for line in PRODUCT_LINES]
+    rows = [
+        {
+            "product_line": line,
+            "revenue": float(raw.get(line, {}).get("revenue", 0) or 0),
+        }
+        for line in PRODUCT_LINES
+    ]
     return pd.DataFrame(rows)
 
 
@@ -112,7 +158,11 @@ def okr_df():
 
 def config():
     raw = load_json(CONFIG_PATH, DEFAULT_CONFIG)
-    return {"incentive_rate": float(raw.get("incentive_rate", DEFAULT_CONFIG["incentive_rate"]) or 0)}
+    return {
+        "incentive_rate": float(
+            raw.get("incentive_rate", DEFAULT_CONFIG["incentive_rate"]) or 0
+        )
+    }
 
 
 def prepare_cost_editor(df: pd.DataFrame) -> pd.DataFrame:
@@ -129,7 +179,9 @@ def prepare_okr_editor(df: pd.DataFrame) -> pd.DataFrame:
     working = df.copy()
     for column in ["team", "objective", "notes"]:
         working[column] = working[column].fillna("").astype(str)
-    working["progress"] = pd.to_numeric(working["progress"], errors="coerce").fillna(0.0)
+    working["progress"] = pd.to_numeric(working["progress"], errors="coerce").fillna(
+        0.0
+    )
     return working
 
 
@@ -157,13 +209,19 @@ def validate_okr_progress(df: pd.DataFrame):
 
 def save_cost_items(df: pd.DataFrame):
     cleaned = prepare_cost_editor(df)
+    invalid_rows = validate_cost_allocations(cleaned)
+    if invalid_rows:
+        raise ValueError("Allocation sums must be 1.0 per row before saving.")
     save_json(COST_PATH, cleaned.to_dict(orient="records"))
 
 
 def save_pnl(df: pd.DataFrame):
     working = df.copy()
     working["revenue"] = pd.to_numeric(working["revenue"], errors="coerce").fillna(0.0)
-    payload = {row["product_line"]: {"revenue": float(row["revenue"])} for _, row in working.iterrows()}
+    payload = {
+        row["product_line"]: {"revenue": float(row["revenue"])}
+        for _, row in working.iterrows()
+    }
     for line in PRODUCT_LINES:
         payload.setdefault(line, {"revenue": 0.0})
     save_json(PNL_PATH, payload)
@@ -171,6 +229,9 @@ def save_pnl(df: pd.DataFrame):
 
 def save_okrs(df: pd.DataFrame):
     cleaned = prepare_okr_editor(df)
+    invalid_rows = validate_okr_progress(cleaned)
+    if invalid_rows:
+        raise ValueError("OKR progress must be between 0 and 1 before saving.")
     save_json(OKR_PATH, cleaned.to_dict(orient="records"))
 
 
@@ -178,9 +239,15 @@ def save_config_value(incentive_rate: float):
     save_json(CONFIG_PATH, {"incentive_rate": float(incentive_rate)})
 
 
-def compute_dashboard(cost_items: pd.DataFrame, pnl: pd.DataFrame, incentive_rate: float):
+def compute_dashboard(
+    cost_items: pd.DataFrame, pnl: pd.DataFrame, incentive_rate: float
+):
     total_cost_by_line = {
-        line: float((cost_items["total_cost"] * cost_items[line]).sum()) if not cost_items.empty else 0.0
+        line: (
+            float((cost_items["total_cost"] * cost_items[line]).sum())
+            if not cost_items.empty
+            else 0.0
+        )
         for line in PRODUCT_LINES
     }
     revenue_by_line = dict(zip(pnl["product_line"], pnl["revenue"]))
@@ -224,15 +291,21 @@ def render_okr_incentive_preview(okrs: pd.DataFrame):
         st.info("Add OKR rows to preview OKR-adjusted team incentive.")
         return
 
-    base_incentive = st.number_input("Base incentive to test", min_value=0.0, value=10000.0, step=1000.0)
+    base_incentive = st.number_input(
+        "Base incentive to test", min_value=0.0, value=10000.0, step=1000.0
+    )
     preview = okrs.copy()
-    preview["OKR-adjusted incentive"] = preview["progress"].clip(lower=0, upper=1) * base_incentive
+    preview["OKR-adjusted incentive"] = (
+        preview["progress"].clip(lower=0, upper=1) * base_incentive
+    )
     st.dataframe(preview, use_container_width=True, hide_index=True)
 
 
 def page_cost_input():
     st.header("Cost Input")
-    st.caption("Edit cost items and allocation weights. Each row should sum to 1.0 across product lines.")
+    st.caption(
+        "Edit cost items and allocation weights. Each row should sum to 1.0 across product lines."
+    )
 
     edited = st.data_editor(
         prepare_cost_editor(cost_df()),
@@ -240,9 +313,13 @@ def page_cost_input():
         use_container_width=True,
         hide_index=True,
         column_config={
-            "total_cost": st.column_config.NumberColumn("total_cost", min_value=0.0, step=1000.0, format="%.2f"),
+            "total_cost": st.column_config.NumberColumn(
+                "total_cost", min_value=0.0, step=1000.0, format="%.2f"
+            ),
             **{
-                line: st.column_config.NumberColumn(line, min_value=0.0, max_value=1.0, step=0.01, format="%.2f")
+                line: st.column_config.NumberColumn(
+                    line, min_value=0.0, max_value=1.0, step=0.01, format="%.2f"
+                )
                 for line in PRODUCT_LINES
             },
         },
@@ -250,19 +327,28 @@ def page_cost_input():
 
     invalid_rows = validate_cost_allocations(edited)
     if invalid_rows:
-        messages = [f"row {row_no} ({row_id}) = {total:.2f}" for row_no, row_id, total in invalid_rows]
+        messages = [
+            f"row {row_no} ({row_id}) = {total:.2f}"
+            for row_no, row_id, total in invalid_rows
+        ]
         st.warning("Allocation sums must be 1.0. Invalid rows: " + ", ".join(messages))
     else:
         st.success("All allocation rows are within tolerance.")
 
     if st.button("Save Cost Items", type="primary"):
-        save_cost_items(edited)
-        st.success("Saved cost items to data/cost_items.json")
+        try:
+            save_cost_items(edited)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success("Saved cost items to data/cost_items.json")
 
 
 def page_pnl_input():
     st.header("PnL Input")
-    st.caption("Enter revenue by product line. Product lines are fixed so the app always has full coverage.")
+    st.caption(
+        "Enter revenue by product line. Product lines are fixed so the app always has full coverage."
+    )
 
     edited = st.data_editor(
         pnl_df(),
@@ -272,7 +358,9 @@ def page_pnl_input():
         disabled=["product_line"],
         column_config={
             "product_line": st.column_config.TextColumn("product_line"),
-            "revenue": st.column_config.NumberColumn("revenue", min_value=0.0, step=1000.0, format="%.2f"),
+            "revenue": st.column_config.NumberColumn(
+                "revenue", min_value=0.0, step=1000.0, format="%.2f"
+            ),
         },
     )
 
@@ -290,7 +378,9 @@ def page_pnl_input():
 def page_dashboard():
     st.header("Dashboard")
     cfg = config()
-    dashboard, totals = compute_dashboard(prepare_cost_editor(cost_df()), pnl_df(), cfg["incentive_rate"])
+    dashboard, totals = compute_dashboard(
+        prepare_cost_editor(cost_df()), pnl_df(), cfg["incentive_rate"]
+    )
 
     st.caption(f"Using saved incentive rate: {cfg['incentive_rate']:.0%}")
     st.dataframe(dashboard, use_container_width=True, hide_index=True)
@@ -307,20 +397,32 @@ def page_okr_tracking():
         use_container_width=True,
         hide_index=True,
         column_config={
-            "progress": st.column_config.NumberColumn("progress", min_value=0.0, max_value=1.0, step=0.05, format="%.2f")
+            "progress": st.column_config.NumberColumn(
+                "progress", min_value=0.0, max_value=1.0, step=0.05, format="%.2f"
+            )
         },
     )
 
     invalid_rows = validate_okr_progress(edited)
     if invalid_rows:
-        messages = [f"row {row_no} ({team}) = {value:.2f}" for row_no, team, value in invalid_rows]
-        st.warning("OKR progress should stay between 0 and 1. Invalid rows: " + ", ".join(messages))
+        messages = [
+            f"row {row_no} ({team}) = {value:.2f}"
+            for row_no, team, value in invalid_rows
+        ]
+        st.warning(
+            "OKR progress should stay between 0 and 1. Invalid rows: "
+            + ", ".join(messages)
+        )
     else:
         st.success("All OKR progress values are within range.")
 
     if st.button("Save OKRs", type="primary"):
-        save_okrs(edited)
-        st.success("Saved OKRs to data/okr.json")
+        try:
+            save_okrs(edited)
+        except ValueError as exc:
+            st.error(str(exc))
+        else:
+            st.success("Saved OKRs to data/okr.json")
 
     render_okr_incentive_preview(prepare_okr_editor(edited))
 
@@ -338,7 +440,9 @@ def page_scenario():
     )
     rate = rate_pct / 100.0
 
-    dashboard, totals = compute_dashboard(prepare_cost_editor(cost_df()), pnl_df(), rate)
+    dashboard, totals = compute_dashboard(
+        prepare_cost_editor(cost_df()), pnl_df(), rate
+    )
     st.dataframe(dashboard, use_container_width=True, hide_index=True)
     render_totals(totals)
     render_okr_incentive_preview(prepare_okr_editor(okr_df()))
@@ -353,7 +457,9 @@ def main():
     ensure_data_files()
 
     st.title("Amber Budget OS v1")
-    st.caption("Local financial planning for costs, product-line PnL, incentives, and OKR tracking.")
+    st.caption(
+        "Local financial planning for costs, product-line PnL, incentives, and OKR tracking."
+    )
 
     page = st.sidebar.radio(
         "Navigate",
